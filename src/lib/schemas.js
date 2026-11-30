@@ -1,6 +1,9 @@
+
 import { uploadFile } from "../services/api.js";
 
-// Describes the fields of each edit form. The edit dialog builds its inputs from these lists.
+// Describes the fields of each edit form.
+// The edit dialog builds its inputs from these lists.
+
 export const skillFields = [
   { key: "title", label: "Group name", required: true, hint: "For example: Frontend, Backend, Tools" },
   { key: "items", label: "Skills", type: "list", hint: "Separate skills with commas." },
@@ -16,6 +19,7 @@ export const projectFields = [
     type: "file",
     accept: "image/png,image/jpeg,image/webp",
     buttonLabel: "Upload screenshot",
+    deleteLabel: "Remove project image",
     upload: (file) => uploadFile("project", file),
   },
   { key: "githubUrl", label: "Source code link", hint: "Starts with https://" },
@@ -56,6 +60,7 @@ export const heroFields = [
     type: "file",
     accept: "image/png,image/jpeg,image/webp",
     buttonLabel: "Upload photo",
+    deleteLabel: "Remove profile photo",
     hint: "Shown faintly behind the About section.",
     upload: (file) => uploadFile("photo", file),
   },
@@ -76,6 +81,7 @@ export const aboutFields = [
 
 export const contactFields = [
   { key: "email", label: "Email address", required: true },
+  { key: "phone", label: "Mobile number", hint: "Include your country code, for example +91." },
   { key: "linkedin", label: "LinkedIn link" },
   { key: "github", label: "GitHub link" },
   { key: "location", label: "Location" },

@@ -1,111 +1,229 @@
+
 import express from "express";
 import rateLimit from "express-rate-limit";
 import { COLLECTIONS } from "./content.js";
 import { HttpError } from "./errors.js";
-import { verifyPassword } from "./security.js";
 import { saveUpload } from "./uploads.js";
 
 function checkCollection(name) {
-  if (!COLLECTIONS[name]) throw new HttpError(404, "Unknown section.");
+  if (!COLLECTIONS[name]) {
+    throw new HttpError(404, "Unknown section.");
+  }
+
   return name;
 }
 
-export function createRouter({ db, store, auth, uploadsDir }) {
+export function createRouter({ store, auth }) {
   const router = express.Router();
 
+  // Limit admin login attempts.
   const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 10,
     standardHeaders: true,
     legacyHeaders: false,
-    message: { error: "Too many sign-in attempts. Wait 15 minutes and try again." },
+    message: {
+      error: "Too many sign-in attempts. Wait 15 minutes and try again.",
+    },
   });
 
+  // Limit visitor contact messages.
   const messageLimiter = rateLimit({
     windowMs: 10 * 60 * 1000,
     limit: 5,
     standardHeaders: true,
     legacyHeaders: false,
-    message: { error: "You've sent several messages recently. Try again in a few minutes." },
+    message: {
+      error: "You've sent several messages recently. Try again in a few minutes.",
+    },
   });
 
-  // Public reads
-  router.get("/content", auth.optionalAuth, (req, res) => {
-    res.json(store.getContent({ includeHidden: Boolean(req.user) }));
+  // --------------------------------
+  // Public portfolio content
+  // --------------------------------
+
+  router.get("/content", auth.optionalAuth, async (req, res) => {
+    const content = await store.getContent({
+      includeHidden: Boolean(req.user),
+    });
+
+    res.json(content);
   });
 
+  // --------------------------------
+  // Authentication
+  // --------------------------------
+
+  // Check current login status.
   router.get("/auth/me", auth.optionalAuth, (req, res) => {
-    res.json({ user: req.user ? { email: req.user.email } : null });
+    res.json({
+      user: req.user
+        ? {
+            id: req.user.id,
+            email: req.user.email,
+          }
+        : null,
+    });
   });
 
-  // Sign in and out
-  router.post("/auth/login", loginLimiter, (req, res) => {
+  // Admin login using Supabase Auth.
+  router.post("/auth/login", loginLimiter, async (req, res) => {
     const email = String(req.body?.email ?? "").trim().toLowerCase();
     const password = String(req.body?.password ?? "");
-    const user = db.prepare("SELECT id, email, password_hash FROM users WHERE email = ?").get(email);
 
-    if (!user || !verifyPassword(password, user.password_hash)) {
-      res.status(401).json({ error: "Email or password is incorrect." });
+    if (!email || !password) {
+      res.status(400).json({
+        error: "Enter your email and password.",
+      });
       return;
     }
-    auth.setSession(res, user);
-    res.json({ user: { email: user.email } });
+
+    const { data, error } = await auth.signIn(email, password);
+
+    if (error || !data.session || !data.user) {
+      res.status(401).json({
+        error: "Invalid email or password.",
+      });
+      return;
+    }
+
+    auth.setSession(res, data.session);
+
+    res.json({
+      user: {
+        id: data.user.id,
+        email: data.user.email,
+      },
+    });
   });
 
-  router.post("/auth/logout", (req, res) => {
-    auth.clearSession(res);
-    res.json({ ok: true });
+  // Admin logout.
+  router.post("/auth/logout", async (req, res) => {
+    await auth.logout(req, res);
+
+    res.json({
+      ok: true,
+    });
   });
 
-  // Owner-only writes. These routes come before the generic /:collection routes below.
-  router.put("/profile", auth.requireAuth, (req, res) => {
-    res.json({ profile: store.updateProfile(req.body) });
+  // --------------------------------
+  // Profile management
+  // --------------------------------
+
+  router.put("/profile", auth.requireAuth, async (req, res) => {
+    const profile = await store.updateProfile(req.body);
+
+    res.json({ profile });
   });
 
-  // Messages from visitors. Only the owner can read or delete them.
-  router.post("/messages", messageLimiter, (req, res) => {
-    store.createMessage(req.body);
-    res.status(201).json({ ok: true });
+  // --------------------------------
+  // Visitor messages
+  // --------------------------------
+
+  router.post("/messages", messageLimiter, async (req, res) => {
+    await store.createMessage(req.body);
+
+    res.status(201).json({
+      ok: true,
+    });
   });
 
-  router.get("/messages", auth.requireAuth, (req, res) => {
-    res.json({ messages: store.listMessages() });
+  // Get visitor messages (admin only).
+  router.get("/messages", auth.requireAuth, async (req, res) => {
+    const messages = await store.listMessages();
+
+    res.json({ messages });
   });
 
-  router.delete("/messages/:id", auth.requireAuth, (req, res) => {
-    store.deleteMessage(req.params.id);
-    res.json({ ok: true });
+  // Delete visitor message (admin only).
+  router.delete("/messages/:id", auth.requireAuth, async (req, res) => {
+    await store.deleteMessage(req.params.id);
+
+    res.json({
+      ok: true,
+    });
   });
 
-  // File uploads. The body is the raw file; the server checks its real type before saving.
+  // --------------------------------
+  // File uploads using Supabase Storage
+  // --------------------------------
+
   router.put(
     "/uploads/:kind",
     auth.requireAuth,
-    express.raw({ type: ["image/*", "application/pdf"], limit: "6mb" }),
-    (req, res) => {
-      res.json({ url: saveUpload({ uploadsDir, kind: req.params.kind, body: req.body }) });
+    express.raw({
+      type: ["image/*", "application/pdf"],
+      limit: "6mb",
+    }),
+    async (req, res) => {
+      const url = await saveUpload({
+        kind: req.params.kind,
+        body: req.body,
+      });
+
+      res.json({ url });
     }
   );
 
-  // Editable lists: skills, projects, education, certifications, achievements
-  router.post("/:collection/reorder", auth.requireAuth, (req, res) => {
-    store.reorder(checkCollection(req.params.collection), req.body?.ids);
-    res.json({ ok: true });
-  });
+  // --------------------------------
+  // Reorder portfolio collections
+  // --------------------------------
 
-  router.post("/:collection", auth.requireAuth, (req, res) => {
-    const item = store.createItem(checkCollection(req.params.collection), req.body);
+  router.post(
+    "/:collection/reorder",
+    auth.requireAuth,
+    async (req, res) => {
+      await store.reorder(
+        checkCollection(req.params.collection),
+        req.body?.ids
+      );
+
+      res.json({
+        ok: true,
+      });
+    }
+  );
+
+  // --------------------------------
+  // Create portfolio item
+  // --------------------------------
+
+  router.post("/:collection", auth.requireAuth, async (req, res) => {
+    const item = await store.createItem(
+      checkCollection(req.params.collection),
+      req.body
+    );
+
     res.status(201).json({ item });
   });
 
-  router.put("/:collection/:id", auth.requireAuth, (req, res) => {
-    const item = store.updateItem(checkCollection(req.params.collection), req.params.id, req.body);
+  // --------------------------------
+  // Update portfolio item
+  // --------------------------------
+
+  router.put("/:collection/:id", auth.requireAuth, async (req, res) => {
+    const item = await store.updateItem(
+      checkCollection(req.params.collection),
+      req.params.id,
+      req.body
+    );
+
     res.json({ item });
   });
 
-  router.delete("/:collection/:id", auth.requireAuth, (req, res) => {
-    store.deleteItem(checkCollection(req.params.collection), req.params.id);
-    res.json({ ok: true });
+  // --------------------------------
+  // Delete portfolio item
+  // --------------------------------
+
+  router.delete("/:collection/:id", auth.requireAuth, async (req, res) => {
+    await store.deleteItem(
+      checkCollection(req.params.collection),
+      req.params.id
+    );
+
+    res.json({
+      ok: true,
+    });
   });
 
   return router;

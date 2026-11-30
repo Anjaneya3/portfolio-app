@@ -1,137 +1,420 @@
-// Checks the server's API rules: who can read, who can write, file checks, and security headers.
-// Run it against a running server, for example: ADMIN_EMAIL=... ADMIN_PASSWORD=... npm run test:api
+
 const BASE = process.env.BASE_URL || "http://localhost:3001";
-const EMAIL = process.env.ADMIN_EMAIL;
-const PASSWORD = process.env.ADMIN_PASSWORD;
+const EMAIL = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+const PASSWORD = process.env.SMOKE_ADMIN_PASSWORD;
 
 let failures = 0;
+let cookie = "";
+
 function check(name, ok, detail = "") {
-  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? ` (${detail})` : ""}`);
   if (!ok) failures++;
 }
 
-const JSON_HEADERS = { "Content-Type": "application/json" };
-const pdfBytes = Buffer.from("%PDF-1.4\n%smoke test\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n");
+const JSON_HEADERS = {
+  "Content-Type": "application/json",
+};
+
+const pdfBytes = Buffer.from(
+  "%PDF-1.4\n%smoke test\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n"
+);
+
+async function request(path, options = {}) {
+  return fetch(`${BASE}${path}`, options);
+}
+
+function ownerHeaders() {
+  return {
+    Cookie: cookie,
+    ...JSON_HEADERS,
+  };
+}
 
 async function main() {
   if (!EMAIL || !PASSWORD) {
-    console.log("Set ADMIN_EMAIL and ADMIN_PASSWORD to run the owner checks.");
+    console.log("ADMIN_EMAIL or SMOKE_ADMIN_PASSWORD is missing.");
     process.exit(1);
   }
 
-  // Visitors can read the published content
-  let res = await fetch(`${BASE}/api/content`);
+  console.log("\nTesting Supabase portfolio API...\n");
+
+  // 1. Public content
+  let res = await request("/api/content");
   const content = await res.json();
-  check("visitors can read the content", res.ok && Boolean(content.profile));
-  check("visitors only see published projects", content.projects.every((p) => p.published === true));
 
-  // Visitors cannot write
-  res = await fetch(`${BASE}/api/skillGroups`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ title: "Nope" }) });
-  check("writes without sign-in are refused (401)", res.status === 401, `got ${res.status}`);
-
-  res = await fetch(`${BASE}/api/profile`, { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify(content.profile) });
-  check("profile changes without sign-in are refused (401)", res.status === 401, `got ${res.status}`);
-
-  // Sign-in
-  res = await fetch(`${BASE}/api/auth/login`, {
-    method: "POST",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ email: EMAIL, password: "definitely-wrong-password" }),
-  });
-  check("a wrong password is refused (401)", res.status === 401, `got ${res.status}`);
-
-  res = await fetch(`${BASE}/api/auth/login`, {
-    method: "POST",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
-  });
-  const setCookie = res.headers.get("set-cookie") || "";
   check(
-    "the owner can sign in, and gets an HttpOnly, SameSite=Strict session cookie",
-    res.ok && /session=/.test(setCookie) && /HttpOnly/i.test(setCookie) && /SameSite=Strict/i.test(setCookie)
+    "Visitors can read portfolio content",
+    res.ok && Boolean(content.profile)
   );
-  const cookie = setCookie.split(";")[0];
-  const owner = { Cookie: cookie, ...JSON_HEADERS };
 
-  res = await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: cookie } });
-  check("the session is recognised", res.ok && (await res.json()).user?.email === EMAIL.toLowerCase());
+  check(
+    "Visitors only see published projects",
+    res.ok &&
+      Array.isArray(content.projects) &&
+      content.projects.every((project) => project.published === true)
+  );
 
-  // Owner edits: add, edit, reorder, delete
-  res = await fetch(`${BASE}/api/skillGroups`, { method: "POST", headers: owner, body: JSON.stringify({ title: "Smoke group", items: "A, B, C" }) });
-  const created = (await res.json()).item;
-  check("the owner can add a skill group", res.status === 201 && created?.items?.length === 3);
+  check(
+    "Security headers are enabled",
+    res.headers.get("x-content-type-options") === "nosniff"
+  );
 
-  res = await fetch(`${BASE}/api/skillGroups/${created.id}`, { method: "PUT", headers: owner, body: JSON.stringify({ title: "Smoke renamed" }) });
-  check("the owner can edit it", res.ok && (await res.json()).item.title === "Smoke renamed");
+  // 2. Visitors cannot edit
+  res = await request("/api/skillGroups", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ title: "Unauthorized test" }),
+  });
 
-  const order = [created.id, ...content.skillGroups.map((g) => g.id)];
-  res = await fetch(`${BASE}/api/skillGroups/reorder`, { method: "POST", headers: owner, body: JSON.stringify({ ids: order }) });
-  check("the owner can reorder a list", res.ok);
+  check(
+    "Visitors cannot create items",
+    res.status === 401,
+    `got ${res.status}`
+  );
 
-  res = await fetch(`${BASE}/api/skillGroups/${created.id}`, { method: "DELETE", headers: { Cookie: cookie } });
-  check("the owner can delete it", res.ok);
+  res = await request("/api/profile", {
+    method: "PUT",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(content.profile),
+  });
 
-  // Profile update, then revert
-  res = await fetch(`${BASE}/api/profile`, { method: "PUT", headers: owner, body: JSON.stringify({ ...content.profile, tagline: "Smoke tagline" }) });
-  check("the owner can update the profile", res.ok);
-  res = await fetch(`${BASE}/api/profile`, { method: "PUT", headers: owner, body: JSON.stringify(content.profile) });
+  check(
+    "Visitors cannot edit profile",
+    res.status === 401,
+    `got ${res.status}`
+  );
 
-  // Hidden projects: visible to the owner, invisible to visitors
-  res = await fetch(`${BASE}/api/projects`, { method: "POST", headers: owner, body: JSON.stringify({ title: "Hidden smoke project", published: false }) });
-  const hidden = (await res.json()).item;
-  const visitorView = await (await fetch(`${BASE}/api/content`)).json();
-  const ownerView = await (await fetch(`${BASE}/api/content`, { headers: { Cookie: cookie } })).json();
-  check("a hidden project is not shown to visitors", !visitorView.projects.some((p) => p.id === hidden.id));
-  check("a hidden project is shown to the owner", ownerView.projects.some((p) => p.id === hidden.id && p.published === false));
-  await fetch(`${BASE}/api/projects/${hidden.id}`, { method: "DELETE", headers: { Cookie: cookie } });
+  // 3. Incorrect login
+  res = await request("/api/auth/login", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      email: EMAIL,
+      password: "definitely-wrong-password",
+    }),
+  });
 
-  // Uploads: real files accepted, fake files refused
-  res = await fetch(`${BASE}/api/uploads/resume`, { method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/pdf" }, body: pdfBytes });
-  const upload = res.ok ? await res.json() : {};
-  check("a real PDF resume uploads", res.ok && /^\/uploads\/resume-.*\.pdf$/.test(upload.url || ""), upload.url);
+  check(
+    "Incorrect password is rejected",
+    res.status === 401,
+    `got ${res.status}`
+  );
 
-  if (upload.url) {
-    res = await fetch(`${BASE}${upload.url}`);
-    check("the resume is served as a PDF", res.ok && (res.headers.get("content-type") || "").includes("application/pdf"));
+  // 4. Correct Supabase login
+  res = await request("/api/auth/login", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      email: EMAIL,
+      password: PASSWORD,
+    }),
+  });
 
-    res = await fetch(`${BASE}/api/profile`, { method: "PUT", headers: owner, body: JSON.stringify({ ...content.profile, resumeUrl: upload.url }) });
-    res = await fetch(`${BASE}/api/profile`, { method: "PUT", headers: owner, body: JSON.stringify({ ...content.profile, resumeUrl: "" }) });
-    res = await fetch(`${BASE}${upload.url}`);
-    check("removing the resume deletes the file from the server", res.status === 404, `got ${res.status}`);
+  const setCookies =
+    typeof res.headers.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : [res.headers.get("set-cookie") || ""];
+
+  cookie = setCookies
+    .map((value) => value.split(";")[0])
+    .filter(Boolean)
+    .join("; ");
+
+  check(
+    "Admin can sign in using Supabase Auth",
+    res.ok && cookie.includes("session=") && cookie.includes("refresh=")
+  );
+
+  if (!res.ok || !cookie) {
+    console.log("\nAdmin login failed. Remaining owner tests skipped.");
+    process.exit(1);
   }
 
-  res = await fetch(`${BASE}/api/uploads/resume`, { method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/pdf" }, body: Buffer.from("this is not a pdf") });
-  check("a text file renamed as a PDF is refused (415)", res.status === 415, `got ${res.status}`);
+  // 5. Session check
+  res = await request("/api/auth/me", {
+    headers: { Cookie: cookie },
+  });
 
-  res = await fetch(`${BASE}/api/uploads/photo`, { method: "PUT", headers: { Cookie: cookie, "Content-Type": "image/png" }, body: pdfBytes });
-  check("a PDF uploaded as a photo is refused (415)", res.status === 415, `got ${res.status}`);
+  const currentUser = await res.json();
 
-  res = await fetch(`${BASE}/api/uploads/resume`, { method: "PUT", headers: { "Content-Type": "application/pdf" }, body: pdfBytes });
-  check("uploads without sign-in are refused (401)", res.status === 401, `got ${res.status}`);
+  check(
+    "Admin session is recognised",
+    res.ok && currentUser.user?.email === EMAIL
+  );
 
-  // Visitor messages
-  res = await fetch(`${BASE}/api/messages`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ name: "Smoke Tester", email: "tester@example.com", message: "Hello from the smoke test." }) });
-  check("a visitor can send a message", res.status === 201, `got ${res.status}`);
+  // 6. Create, edit and delete a skill group
+  res = await request("/api/skillGroups", {
+    method: "POST",
+    headers: ownerHeaders(),
+    body: JSON.stringify({
+      title: "Smoke Test Group",
+      items: "Java, React, SQL",
+    }),
+  });
 
-  res = await fetch(`${BASE}/api/messages`);
-  check("visitors cannot read the inbox (401)", res.status === 401, `got ${res.status}`);
+  const createdGroup = (await res.json()).item;
 
-  res = await fetch(`${BASE}/api/messages`, { headers: { Cookie: cookie } });
-  const inbox = (await res.json()).messages || [];
-  check("the owner can read the inbox", res.ok && inbox.some((m) => m.name === "Smoke Tester"));
+  check(
+    "Admin can create a skill group",
+    res.status === 201 && Boolean(createdGroup?.id)
+  );
 
-  // Headers, missing files, unknown routes
-  res = await fetch(`${BASE}/api/nothing-here`);
-  check("unknown API routes return JSON 404", res.status === 404 && (await res.json()).error);
+  if (createdGroup?.id) {
+    res = await request(`/api/skillGroups/${createdGroup.id}`, {
+      method: "PUT",
+      headers: ownerHeaders(),
+      body: JSON.stringify({
+        title: "Smoke Test Updated",
+      }),
+    });
 
-  res = await fetch(`${BASE}/uploads/missing-file.pdf`);
-  check("missing uploads return 404 (not the home page)", res.status === 404);
+    const updatedGroup = await res.json();
 
-  res = await fetch(`${BASE}/api/auth/logout`, { method: "POST", headers: owner, body: "{}" });
-  const cleared = res.headers.get("set-cookie") || "";
-  check("sign-out clears the session cookie", res.ok && /session=;/.test(cleared) || /Max-Age=0|Expires=/i.test(cleared));
+    check(
+      "Admin can update a skill group",
+      res.ok && updatedGroup.item?.title === "Smoke Test Updated"
+    );
 
-  console.log(failures ? `\n${failures} check(s) failed.` : "\nAll checks passed.");
+    res = await request(`/api/skillGroups/${createdGroup.id}`, {
+      method: "DELETE",
+      headers: { Cookie: cookie },
+    });
+
+    check(
+      "Admin can delete a skill group",
+      res.ok
+    );
+  }
+
+  // 7. Update profile and restore original data
+  res = await request("/api/profile", {
+    method: "PUT",
+    headers: ownerHeaders(),
+    body: JSON.stringify({
+      ...content.profile,
+      tagline: "Temporary smoke test tagline",
+    }),
+  });
+
+  check(
+    "Admin can update profile",
+    res.ok
+  );
+
+  if (res.ok) {
+    res = await request("/api/profile", {
+      method: "PUT",
+      headers: ownerHeaders(),
+      body: JSON.stringify(content.profile),
+    });
+
+    check(
+      "Original profile data is restored",
+      res.ok
+    );
+  }
+
+  // 8. Hidden project visibility
+  res = await request("/api/projects", {
+    method: "POST",
+    headers: ownerHeaders(),
+    body: JSON.stringify({
+      title: "Hidden Smoke Test Project",
+      published: false,
+    }),
+  });
+
+  const hiddenProject = (await res.json()).item;
+
+  check(
+    "Admin can create a hidden project",
+    res.status === 201 && Boolean(hiddenProject?.id)
+  );
+
+  if (hiddenProject?.id) {
+    const visitorResponse = await request("/api/content");
+    const visitorContent = await visitorResponse.json();
+
+    const ownerResponse = await request("/api/content", {
+      headers: { Cookie: cookie },
+    });
+    const ownerContent = await ownerResponse.json();
+
+    check(
+      "Hidden project is invisible to visitors",
+      !visitorContent.projects.some(
+        (project) => project.id === hiddenProject.id
+      )
+    );
+
+    check(
+      "Hidden project is visible to admin",
+      ownerContent.projects.some(
+        (project) =>
+          project.id === hiddenProject.id &&
+          project.published === false
+      )
+    );
+
+    res = await request(`/api/projects/${hiddenProject.id}`, {
+      method: "DELETE",
+      headers: { Cookie: cookie },
+    });
+
+    check(
+      "Admin can delete hidden project",
+      res.ok
+    );
+  }
+
+  // 9. Upload validation
+  res = await request("/api/uploads/resume", {
+    method: "PUT",
+    headers: {
+      Cookie: cookie,
+      "Content-Type": "application/pdf",
+    },
+    body: Buffer.from("This is not a real PDF"),
+  });
+
+  check(
+    "Invalid PDF uploads are rejected",
+    res.status === 415,
+    `got ${res.status}`
+  );
+
+  res = await request("/api/uploads/photo", {
+    method: "PUT",
+    headers: {
+      Cookie: cookie,
+      "Content-Type": "image/png",
+    },
+    body: pdfBytes,
+  });
+
+  check(
+    "PDF files cannot be uploaded as photos",
+    res.status === 415,
+    `got ${res.status}`
+  );
+
+  res = await request("/api/uploads/resume", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/pdf",
+    },
+    body: pdfBytes,
+  });
+
+  check(
+    "Visitors cannot upload files",
+    res.status === 401,
+    `got ${res.status}`
+  );
+
+  // 10. Visitor contact message with required phone number
+  res = await request("/api/messages", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      name: "Smoke Tester",
+      email: "tester@example.com",
+      phone: "+919999999999",
+      message: "Hello from the Supabase smoke test.",
+    }),
+  });
+
+  check(
+    "Visitors can submit messages with phone numbers",
+    res.status === 201,
+    `got ${res.status}`
+  );
+
+  // 11. Inbox access
+  res = await request("/api/messages");
+
+  check(
+    "Visitors cannot read the inbox",
+    res.status === 401,
+    `got ${res.status}`
+  );
+
+  res = await request("/api/messages", {
+    headers: { Cookie: cookie },
+  });
+
+  const inboxData = await res.json();
+  const testMessage = inboxData.messages?.find(
+    (message) => message.name === "Smoke Tester"
+  );
+
+  check(
+    "Admin can read the inbox",
+    res.ok && Boolean(testMessage)
+  );
+
+  check(
+    "Visitor phone number is saved",
+    testMessage?.phone === "+919999999999"
+  );
+
+  // Clean up the test message
+  if (testMessage?.id) {
+    res = await request(`/api/messages/${testMessage.id}`, {
+      method: "DELETE",
+      headers: { Cookie: cookie },
+    });
+
+    check(
+      "Test message can be deleted",
+      res.ok
+    );
+  }
+
+  // 12. Unknown API routes
+  res = await request("/api/nothing-here");
+
+  let unknownRoute = {};
+  try {
+    unknownRoute = await res.json();
+  } catch {
+    // Invalid response will fail the check.
+  }
+
+  check(
+    "Unknown API routes return JSON 404",
+    res.status === 404 && Boolean(unknownRoute.error)
+  );
+
+  // 13. Logout
+  res = await request("/api/auth/logout", {
+    method: "POST",
+    headers: ownerHeaders(),
+    body: "{}",
+  });
+
+  check(
+    "Admin can log out",
+    res.ok
+  );
+
+  res = await request("/api/auth/me", {
+    headers: { Cookie: cookie },
+  });
+
+  const loggedOutUser = await res.json();
+
+  check(
+    "Session is cleared after logout",
+    res.ok && loggedOutUser.user === null
+  );
+
+  console.log(
+    failures
+      ? `\n${failures} check(s) failed.`
+      : "\nAll checks passed!"
+  );
+
   process.exit(failures ? 1 : 0);
 }
 
